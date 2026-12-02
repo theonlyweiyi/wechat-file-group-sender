@@ -13,6 +13,7 @@ import sys
 import time
 import json
 import threading
+import uuid
 from datetime import datetime
 from io import BytesIO
 
@@ -26,6 +27,7 @@ from send_outcome import SendOutcome, SendResult, Stage
 from retry import RetryPolicy, RetryQueue, EntryStatus
 from state_store import StateStore, ListAppender
 from config_store import ConfigStore, PERSIST_FIELDS
+from version import about_info, VERSION, APP_NAME
 
 app = Flask(__name__)
 app.secret_key = 'wechat_sender_secret_key_2026'
@@ -156,6 +158,7 @@ _INITIAL_STATE = {
     "queue": [],                     # 全部发送条目（含每次尝试的历史）
     "needs_review": [],              # ⚠ 状态不明、等人工判断的条目
     "stats": None,                   # 本轮统计
+    "success_list": [],              # 发送成功清单: [{file, name, attempts}, ...]
     "active_queue": None,            # 运行中的 RetryQueue 实例（不持久化）
     # ── 持久化相关（缺口4）──
     "enable_msg": False,             # 是否附带消息
@@ -254,13 +257,27 @@ HTML = r'''<!DOCTYPE html>
     color: var(--text);
     min-height: 100vh;
   }
+  /* 模态框打开时锁住背景页面滚动（由 JS 加这个类）。
+     用 position:fixed + top 负值，而不是 overflow:hidden——
+     后者会让浏览器重置滚动位置（打开弹窗时页面会「弹回顶部」）。*/
+  body.modal-locked {
+    position: fixed;
+    top: var(--modal-lock-top, 0px);
+    left: 0; right: 0;
+    width: 100%;
+    overflow: hidden;
+  }
 
   .container { max-width: 860px; margin: 0 auto; padding: 24px 20px; }
 
   /* Header */
-  .header { text-align: center; padding: 32px 0; }
+  .header { text-align: center; padding: 32px 0 24px; }
   .header h1 { font-size: 26px; font-weight: 700; color: var(--text); }
   .header p { color: var(--text-light); margin-top: 6px; font-size: 14px; }
+  /* 页头右上角的工具按钮 */
+  .header-tools {
+    display: flex; gap: 8px; justify-content: center; margin-top: 14px;
+  }
 
   /* Card */
   .card {
@@ -420,6 +437,31 @@ HTML = r'''<!DOCTYPE html>
   .stats-conclusion.ok { background: #f0fdf4; border-color: #bbf7d0; color: #15803d; }
   .stats-conclusion.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
 
+  /* 发送成功清单 */
+  .success-list-box {
+    margin-top: 14px; padding: 10px 12px;
+    background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: var(--radius-sm);
+  }
+  .sl-head {
+    font-size: 13px; color: #15803d; cursor: pointer; font-weight: 600;
+    display: flex; align-items: center; gap: 8px; user-select: none;
+  }
+  .sl-head b { color: #166534; }
+  .sl-head .um-toggle { margin-left: auto; font-weight: 400; opacity: .7; }
+  .sl-body { margin-top: 8px; max-height: 300px; overflow-y: auto; }
+  .sl-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .sl-table th {
+    text-align: left; padding: 5px 8px; color: #166534; font-weight: 600;
+    border-bottom: 1px solid #bbf7d0; position: sticky; top: 0; background: #f0fdf4;
+  }
+  .sl-table td {
+    padding: 4px 8px; border-bottom: 1px solid #dcfce7;
+    color: #14532d; word-break: break-all;
+  }
+  .sl-table tr:nth-child(even) td { background: rgba(255,255,255,.55); }
+  .sl-index { color: #86efac; text-align: right; }
+  .sl-retry { color: #d97706; }
+
   /* Progress */
   .progress-wrap { margin: 14px 0; }
   .progress-bar {
@@ -558,6 +600,115 @@ HTML = r'''<!DOCTYPE html>
   .recent-row select { flex: 1; min-width: 0; font-size: 12px; padding: 6px 10px; }
   .recent-label { font-size: 12px; color: var(--text-muted); flex-shrink: 0; }
 
+  /* ═══ 关于本软件 模态框 ═══════════════════════════════════ */
+  .modal-mask {
+    position: fixed; inset: 0; z-index: 9000;
+    background: rgba(15, 23, 42, .45);
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px; animation: modalFade .18s ease;
+    /* 遮罩层吃掉滚轮，不让它传给背景页面 */
+    overscroll-behavior: contain;
+  }
+  @keyframes modalFade { from { opacity: 0; } to { opacity: 1; } }
+  .modal-box {
+    background: var(--card); border-radius: var(--radius);
+    width: 100%; max-width: 560px; max-height: 86vh;
+    display: flex; flex-direction: column;
+    box-shadow: 0 20px 50px rgba(0,0,0,.28);
+    animation: modalUp .2s cubic-bezier(.2,.9,.3,1);
+    overflow: hidden;
+  }
+  @keyframes modalUp {
+    from { transform: translateY(14px) scale(.98); opacity: 0; }
+    to { transform: none; opacity: 1; }
+  }
+  .modal-head {
+    display: flex; align-items: flex-start; gap: 12px;
+    padding: 20px 22px 14px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(135deg, #f8fafc 0%, #eef2ff 100%);
+  }
+  .modal-title { display: flex; align-items: center; gap: 12px; }
+  .app-badge {
+    width: 42px; height: 42px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 22px; background: #fff; border-radius: 11px;
+    border: 1px solid var(--border);
+  }
+  .app-name { font-size: 16px; font-weight: 700; color: var(--text); }
+  .app-ver { font-size: 12px; color: var(--text-light); margin-top: 2px; }
+  .app-ver b { color: var(--primary); font-size: 13px; }
+  .app-ver .dot { margin: 0 5px; opacity: .5; }
+  .modal-close {
+    margin-left: auto; font-size: 16px; color: var(--text-muted);
+    border: none; background: transparent; cursor: pointer;
+    padding: 4px 8px; border-radius: 6px;
+  }
+  .modal-close:hover { background: rgba(0,0,0,.06); color: var(--text); }
+  .modal-body {
+    padding: 18px 22px; overflow-y: auto; flex: 1;
+    /* 关键：内容不足一屏时，滚轮到此为止，不再传给背景页面。
+       没有这条，在模态框里滚动会带着整个外层界面一起滚。*/
+    overscroll-behavior: contain;
+    /* 旧版 WebView2 不支持 overscroll-behavior，用 JS 兜底（见 JS 注释）*/
+    -webkit-overflow-scrolling: touch;
+  }
+  .about-desc {
+    font-size: 13px; color: var(--text-light); line-height: 1.65;
+    padding-bottom: 14px; margin-bottom: 14px;
+    border-bottom: 1px dashed var(--border);
+  }
+  .about-section { margin-bottom: 16px; }
+  .about-sec-title {
+    font-size: 12px; font-weight: 700; color: var(--text-muted);
+    text-transform: uppercase; letter-spacing: .5px; margin-bottom: 9px;
+  }
+  .about-sec-toggle {
+    display: flex; align-items: center; cursor: pointer; user-select: none;
+    text-transform: none; letter-spacing: 0; font-size: 13px;
+  }
+  .about-sec-toggle .um-toggle { margin-left: auto; font-weight: 400; }
+
+  /* 更新条目 */
+  .cl-item {
+    display: flex; gap: 9px; align-items: flex-start;
+    font-size: 13px; line-height: 1.55; padding: 3px 0;
+  }
+  .cl-tag {
+    flex-shrink: 0; font-size: 10px; font-weight: 700;
+    padding: 2px 6px; border-radius: 4px; margin-top: 1px;
+    min-width: 30px; text-align: center;
+  }
+  .cl-tag.feat { background: #dbeafe; color: #1d4ed8; }
+  .cl-tag.fix { background: #fee2e2; color: #b91c1c; }
+  .cl-tag.refactor { background: #ede9fe; color: #6d28d9; }
+  .cl-tag.perf { background: #fef3c7; color: #b45309; }
+  .cl-tag.other { background: #f1f5f9; color: #475569; }
+  .cl-text { color: var(--text); }
+
+  /* 历史版本 */
+  .cl-ver {
+    font-size: 12px; font-weight: 700; color: var(--text);
+    margin: 12px 0 5px; display: flex; align-items: baseline; gap: 7px;
+  }
+  .cl-ver:first-child { margin-top: 0; }
+  .cl-ver-date { font-size: 11px; font-weight: 400; color: var(--text-muted); }
+
+  .about-meta {
+    display: flex; flex-wrap: wrap; gap: 16px;
+    padding-top: 14px; border-top: 1px dashed var(--border);
+    font-size: 11px; color: var(--text-muted);
+  }
+  .about-meta span { margin-right: 5px; }
+  .about-meta b { color: var(--text-light); font-weight: 600; }
+
+  .modal-foot {
+    padding: 13px 22px; border-top: 1px solid var(--border);
+    display: flex; justify-content: flex-end; gap: 8px;
+    background: var(--input-bg);
+  }
+  .modal-foot .btn { text-decoration: none; }
+
   /* 配置路径提示 */
   .cfg-path { font-size: 11px; color: var(--text-muted); word-break: break-all; }
 
@@ -575,13 +726,71 @@ HTML = r'''<!DOCTYPE html>
   <div class="header">
     <h1>📁 微信文件群发工具</h1>
     <p>按关键词匹配文件，自动发送给对应的微信联系人</p>
+    <div class="header-tools">
+      <button class="btn btn-sm btn-outline" onclick="clearConfig()" title="删除磁盘上保存的配置，下次启动不再自动恢复（当前界面保留）">
+        🗑️ 清除配置
+      </button>
+      <button class="btn btn-sm btn-danger" onclick="resetAll()" title="彻底重置：清空文件夹、映射表、预览、日志、汇总，并把界面恢复到初始状态">
+        ♻️ 全部清除
+      </button>
+      <button class="btn btn-sm btn-outline" onclick="showAbout()" title="查看版本号与更新内容">
+        ℹ️ 关于
+      </button>
+    </div>
+  </div>
+
+  <!-- 关于本软件 -->
+  <div class="modal-mask" id="aboutModal" style="display:none;" onclick="maskClose(event)">
+    <div class="modal-box" onclick="event.stopPropagation()">
+      <div class="modal-head">
+        <div class="modal-title">
+          <span class="app-badge">📁</span>
+          <div>
+            <div class="app-name" id="aboutAppName">微信文件群发工具</div>
+            <div class="app-ver">
+              版本 <b id="aboutVersion">—</b>
+              <span class="dot">·</span>
+              <span id="aboutDate">—</span>
+            </div>
+          </div>
+        </div>
+        <button class="btn-icon modal-close" onclick="hideAbout()" title="关闭">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="about-desc" id="aboutDesc"></div>
+
+        <div class="about-section">
+          <div class="about-sec-title">本次更新</div>
+          <div id="aboutLatest"></div>
+        </div>
+
+        <div class="about-section">
+          <div class="about-sec-title about-sec-toggle" onclick="toggleHistory()">
+            <span>历史版本</span>
+            <span class="um-toggle" id="histToggle">收起 ▴</span>
+          </div>
+          <div id="aboutHistory" style="display:block;"></div>
+        </div>
+
+        <div class="about-meta">
+          <div><span>作者</span><b id="aboutAuthor">—</b></div>
+          <div><span>许可</span><b id="aboutLicense">—</b></div>
+          <div><span>运行环境</span><b id="aboutRuntime">—</b></div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <a id="aboutHome" href="#" target="_blank" class="btn btn-sm btn-outline">项目主页</a>
+        <button class="btn btn-sm btn-primary" onclick="hideAbout()">知道了</button>
+      </div>
+    </div>
   </div>
 
   <!-- 配置恢复提示（启动时若读到已保存的配置） -->
   <div class="restore-banner" id="restoreBanner" style="display:none;">
     <span id="restoreText">已恢复上次使用的设置</span>
     <div class="rb-actions">
-      <button class="btn btn-sm btn-outline" onclick="clearConfig()">清除配置</button>
       <button class="btn btn-sm btn-outline" onclick="hideRestoreBanner()">知道了</button>
     </div>
   </div>
@@ -774,6 +983,25 @@ HTML = r'''<!DOCTYPE html>
     <div class="card-title"><span class="icon">📈</span> 发送汇总</div>
     <div id="statsBody" style="display:flex;gap:10px;flex-wrap:wrap;"></div>
     <div class="stats-conclusion" id="statsConclusion" style="display:none;"></div>
+
+    <!-- 发送成功清单：逐条列出「哪个文件发给了谁」-->
+    <div class="success-list-box" id="successListBox" style="display:none;">
+      <div class="sl-head" onclick="toggleSuccessList()">
+        <span>✅ 发送成功清单 <b id="successListCount">0</b> 条</span>
+        <span class="um-toggle" id="slToggle">收起 ▴</span>
+      </div>
+      <div class="sl-body" id="successListBody" style="display:none;">
+        <table class="sl-table">
+          <thead><tr>
+            <th style="width:18px;">#</th>
+            <th>文件名</th>
+            <th style="width:22%;">收件人（备注名/昵称）</th>
+            <th style="width:70px;">尝试次数</th>
+          </tr></thead>
+          <tbody id="successListRows"></tbody>
+        </table>
+      </div>
+    </div>
   </div>
 
   <!-- 日志 -->
@@ -787,6 +1015,12 @@ HTML = r'''<!DOCTYPE html>
 </div>
 
 <script>
+// ─── 全局状态 ──────────────────────────────────────────────
+// previewData / previewView 提前声明：
+// resetAll() 里会用到 previewData，若声明在函数后面会撞 let 的暂时性死区。
+let previewData = null;      // 缓存最近一次预览结果
+let previewView = 'contact'; // 'contact' = 按联系人(发送计划) | 'keyword' = 按关键词(明细)
+
 // ══════════════════════════════════════════════════════════════
 //  设置加载与持久化（缺口4）
 // ══════════════════════════════════════════════════════════════
@@ -879,25 +1113,102 @@ function hideRestoreBanner() {
   document.getElementById('restoreBanner').style.display = 'none';
 }
 
+// 重置界面到初始状态
+// opts: { logs: 是否连日志一起清, recent: 是否清最近文件夹, stats: 是否清汇总 }
+function resetUi(opts) {
+  const o = Object.assign({ logs: false, recent: false, stats: false }, opts || {});
+
+  // 步骤1：文件夹
+  document.getElementById('folderPath').value = '';
+  document.getElementById('folderFiles').style.display = 'none';
+  document.getElementById('folderFiles').innerHTML = '';
+  if (o.recent) {
+    document.getElementById('recentRow').style.display = 'none';
+    const sel = document.getElementById('recentFolders');
+    sel.innerHTML = '<option value="">— 选择历史文件夹 —</option>';
+  }
+
+  // 步骤2：映射表（上传 + 手动输入两种来源都要清）
+  document.getElementById('excelFile').value = '';
+  const exSt = document.getElementById('excelStatus');
+  exSt.style.display = 'none';
+  exSt.innerHTML = '';
+  document.getElementById('mappingBody').innerHTML = '';
+  document.getElementById('manualStatus').style.display = 'none';
+  document.getElementById('manualStatus').innerHTML = '';
+  switchMappingTab('upload');
+
+  // 步骤3：预览与统计
+  document.getElementById('previewCard').style.display = 'none';
+  document.getElementById('previewHead').innerHTML = '';
+  document.getElementById('previewBody').innerHTML = '';
+  document.getElementById('previewEmpty').style.display = 'block';
+  document.getElementById('mergeTip').textContent = '';
+  document.getElementById('sendStatus').textContent = '';
+
+  // 汇总与复核
+  if (o.stats) {
+    document.getElementById('statsCard').style.display = 'none';
+    document.getElementById('statsBody').innerHTML = '';
+    const sc = document.getElementById('statsConclusion');
+    sc.style.display = 'none';
+    sc.textContent = '';
+    document.getElementById('reviewCard').style.display = 'none';
+    document.getElementById('reviewList').innerHTML = '';
+  }
+
+  // 进度与日志
+  document.getElementById('progressArea').style.display = 'none';
+  document.getElementById('progressFill').style.width = '0%';
+  document.getElementById('progressText').textContent = '0 / 0';
+  document.getElementById('progressPercent').textContent = '0%';
+  if (o.logs) {
+    document.getElementById('logArea').innerHTML = '';
+  }
+
+  // 选项与提示
+  document.getElementById('msgText').value = '';
+  document.getElementById('enableMsg').checked = false;
+  document.getElementById('maxRetries').value = '2';
+  toggleMessage();
+  hideRestoreBanner();
+  document.getElementById('configPathHint').style.display = 'none';
+  document.getElementById('btnSend').disabled = true;
+}
+
+// 清除配置：只删磁盘存档，保留当前界面
 async function clearConfig() {
-  if (!confirm('确定清除已保存的配置？\n\n将同时重置当前界面上的文件夹、映射关系和选项。')) return;
+  if (!confirm('确定清除已保存的配置？\n\n' +
+               '将删除磁盘上的配置存档（下次启动不再自动恢复），\n' +
+               '当前界面上的内容会保留。')) return;
   const res = await fetch('/api/settings', { method: 'DELETE' });
   const data = await res.json();
   if (data.error) return toast(data.error, 'error');
 
-  // 重置界面
-  document.getElementById('folderPath').value = '';
-  document.getElementById('msgText').value = '';
-  document.getElementById('enableMsg').checked = false;
-  document.getElementById('maxRetries').value = '2';
-  document.getElementById('mappingBody').innerHTML = '';
-  document.getElementById('folderFiles').style.display = 'none';
-  document.getElementById('previewCard').style.display = 'none';
-  document.getElementById('recentRow').style.display = 'none';
-  document.getElementById('configPathHint').style.display = 'none';
-  toggleMessage();
-  hideRestoreBanner();
-  toast('已清除保存的配置', 'success');
+  // 配置已从磁盘删除，但界面内容保留；只提示一下
+  const hint = document.getElementById('configPathHint');
+  hint.textContent = '配置已清除，下次启动不会自动恢复';
+  hint.style.display = 'block';
+  toast('已清除保存的配置（当前界面内容保留）', 'success');
+}
+
+// 全部清除：彻底恢复到初始状态
+async function resetAll() {
+  if (!confirm('确定全部清除？\n\n' +
+               '将清空：\n' +
+               '· 文件夹路径与文件列表\n' +
+               '· 映射表（上传的 Excel 与手动输入的行）\n' +
+               '· 匹配预览与分配统计\n' +
+               '· 发送日志、汇总、待人工确认\n' +
+               '· 磁盘上保存的配置与上传的文件\n\n' +
+               '界面会恢复到刚启动时的样子。')) return;
+  const res = await fetch('/api/reset_all', { method: 'POST' });
+  const data = await res.json();
+  if (data.error) return toast(data.error, 'error');
+
+  resetUi({ logs: true, recent: true, stats: true });
+  previewData = null;
+  toast('已全部清除，程序恢复到初始状态', 'success');
 }
 
 // 把界面上的附言/重试设置存回后端（防抖）
@@ -1017,9 +1328,18 @@ async function scanFolder() {
 
 // ─── Excel 上传 ────────────────────────────────────────────
 async function handleExcelUpload(event) {
-  const file = event.target.files[0];
+  const input = event.target;
+  const file = input.files && input.files[0];
+  // 关键：读完立刻把 input.value 清空。
+  // 否则用户「选了同一个文件」时 value 没变化，change 事件不再触发，
+  // 表现就是「改了文件内容但界面不刷新」。
+  input.value = '';
   if (!file) return;
+  await uploadExcelFile(file);
+}
 
+// 实际上传逻辑（点击选择与拖拽共用）
+async function uploadExcelFile(file) {
   const formData = new FormData();
   formData.append('file', file);
 
@@ -1029,10 +1349,39 @@ async function handleExcelUpload(event) {
 
   if (data.error) {
     el.style.display = 'block';
-    el.innerHTML = `<div style="color:var(--danger);margin-top:8px;">⚠ ${escapeHtml(data.error)}</div>`;
+    el.innerHTML = `<div style="color:var(--danger);margin-top:8px;">⚠ ${escapeHtml(data.error)}
+      <button class="btn-text" onclick="removeUploadedMapping()">✕ 移除</button></div>`;
   } else {
     el.style.display = 'block';
-    el.innerHTML = `<div class="file-uploaded">📑 ${escapeHtml(data.filename)} — ${data.count} 条映射</div>`;
+    el.innerHTML = `<div class="file-uploaded">📑 ${escapeHtml(data.filename)} — ${data.count} 条映射</div>
+      <div style="margin-top:6px;">
+        <button class="btn-text" onclick="removeUploadedMapping()">✕ 移除该映射表</button>
+        <span style="font-size:11px;color:var(--text-muted);margin-left:6px;">可重新选择其他文件</span>
+      </div>`;
+  }
+  // 手动输入页签的行数要跟着映射数走，否则用户切过去看到的是空的
+  refreshManualRows(data.count || 0);
+}
+
+// 移除已上传的映射表（前端清状态，后端清文件）
+async function removeUploadedMapping() {
+  await fetch('/api/upload_excel/remove', { method: 'POST' });
+  document.getElementById('excelStatus').style.display = 'none';
+  document.getElementById('excelStatus').innerHTML = '';
+  document.getElementById('excelFile').value = '';
+  refreshManualRows(0);
+  toast('已移除映射表', 'success');
+}
+
+// 把手工输入区的行数调整为 n（不碰已有内容，除非要清空）
+function refreshManualRows(n) {
+  const body = document.getElementById('mappingBody');
+  if (!body) return;
+  if (n <= 0) { body.innerHTML = ''; return; }
+  const cur = body.querySelectorAll('tr').length;
+  if (cur === 0) {
+    body.innerHTML = '';
+    for (let i = 0; i < n; i++) addMappingRow();
   }
 }
 
@@ -1062,8 +1411,6 @@ function toggleMessage() {
 }
 
 // ─── 预览匹配 ──────────────────────────────────────────────
-let previewData = null;      // 缓存最近一次预览结果
-let previewView = 'contact'; // 'contact' = 按联系人(发送计划) | 'keyword' = 按关键词(明细)
 
 function escapeFileList(files) {
   return files.length > 0
@@ -1266,7 +1613,11 @@ async function pollStatus() {
   renderReview(data.needs_review || []);
 
   // 发送汇总
-  if (data.stats) renderStats(data.stats);
+  if (data.stats) {
+    renderStats(data.stats);
+    // 成功清单单独拉（明细不在 status 里，避免每 800ms 全量传）
+    loadSuccessList();
+  }
 
   // 发送状态
   document.getElementById('sendStatus').textContent =
@@ -1331,6 +1682,7 @@ async function handleReview(name, action) {
   if (data.error) return toast(data.error, 'error');
   renderReview(data.needs_review || []);
   if (data.stats) renderStats(data.stats);
+  loadSuccessList();
   toast(action === 'confirm' ? `已标记「${name}」为发送成功` : `已将「${name}」重新入队`, 'success');
   if (data.hint) toast(data.hint, 'info');
 }
@@ -1382,6 +1734,174 @@ function renderStats(s) {
   }
 }
 
+// ─── 关于本软件 ────────────────────────────────────────────
+let aboutCache = null;
+
+async function showAbout() {
+  const modal = document.getElementById('aboutModal');
+  // 锁住背景页面滚动：模态框打开时，滚轮不应该带动外层界面。
+  //
+  // 用 position:fixed 锁 body（配合 top:-scrollY），而不是 overflow:hidden——
+  // 后者会让浏览器重置滚动位置，用户看到的是「打开关于，页面弹回顶部」。
+  const savedScroll = window.scrollY;
+  modal.style.display = 'flex';
+  document.body.style.setProperty('--modal-lock-top', `-${savedScroll}px`);
+  document.body.classList.add('modal-locked');
+
+  // 先显示骨架，避免点开时空白
+  if (!aboutCache) {
+    try {
+      const res = await fetch('/api/about');
+      aboutCache = await res.json();
+    } catch (e) {
+      aboutCache = null;
+    }
+  }
+  if (!aboutCache) {
+    document.getElementById('aboutLatest').innerHTML =
+      '<div class="cl-item"><span class="cl-text" style="color:var(--danger)">读取版本信息失败</span></div>';
+    return;
+  }
+  renderAbout(aboutCache);
+}
+
+function renderAbout(a) {
+  document.getElementById('aboutAppName').textContent = a.app_name || '微信文件群发工具';
+  document.getElementById('aboutVersion').textContent = a.version || '—';
+  document.getElementById('aboutDate').textContent = a.release_date || '—';
+  document.getElementById('aboutDesc').textContent = a.description || '';
+  document.getElementById('aboutAuthor').textContent = a.author || '—';
+  document.getElementById('aboutLicense').textContent = a.license || '—';
+  const rt = a.runtime || {};
+  document.getElementById('aboutRuntime').textContent =
+    `Python ${rt.python || '?'}` + (rt.frozen ? '（单文件版）' : '（源码运行）');
+  const home = document.getElementById('aboutHome');
+  if (a.homepage) { home.href = a.homepage; home.style.display = ''; }
+  else home.style.display = 'none';
+
+  // 本次更新
+  const latest = a.latest;
+  document.getElementById('aboutLatest').innerHTML = latest
+    ? renderClItems(latest.items, a.type_labels)
+    : '<div class="cl-item"><span class="cl-text">暂无更新记录</span></div>';
+
+  // 历史版本（最新的那条已在「本次更新」里显示，这里跳过）
+  const hist = (a.changelog || []).slice(1);
+  document.getElementById('aboutHistory').innerHTML = hist.map(v => `
+    <div class="cl-ver">v${escapeHtml(v.version)}
+      <span class="cl-ver-date">${escapeHtml(v.date || '')}</span></div>
+    ${renderClItems(v.items, a.type_labels)}
+  `).join('');
+  // 默认展开历史版本：内容足够长，滚轮在模态框内有东西可滚，
+  // 不会「滑不动」而误以为程序卡了。
+  document.getElementById('aboutHistory').style.display = 'block';
+  document.getElementById('histToggle').textContent = '收起 ▴';
+}
+
+function renderClItems(items, labels) {
+  const labels2 = labels || {};
+  return (items || []).map(it => {
+    const t = it.type || 'other';
+    const label = labels2[t] || '其他';
+    return `<div class="cl-item">
+      <span class="cl-tag ${escapeHtml(t)}">${escapeHtml(label)}</span>
+      <span class="cl-text">${escapeHtml(it.text)}</span>
+    </div>`;
+  }).join('');
+}
+
+function hideAbout() {
+  const body = document.body;
+  // 记录锁定时的偏移，解除锁定后把滚动位置还回去
+  const top = parseFloat(
+    (body.style.getPropertyValue('--modal-lock-top') || '0px').replace('px', '')) || 0;
+  document.getElementById('aboutModal').style.display = 'none';
+  body.classList.remove('modal-locked');
+  body.style.removeProperty('--modal-lock-top');
+  // 恢复原来的滚动位置（top 为负值时取反）
+  window.scrollTo(0, -top);
+}
+
+function toggleHistory() {
+  const h = document.getElementById('aboutHistory');
+  const t = document.getElementById('histToggle');
+  const shown = h.style.display !== 'none';
+  h.style.display = shown ? 'none' : 'block';
+  t.textContent = shown ? '展开 ▾' : '收起 ▴';
+}
+
+// 点击遮罩空白处关闭
+function maskClose(e) {
+  if (e.target.id === 'aboutModal') hideAbout();
+}
+
+// 兜底：遮罩层吃掉滚轮事件。
+// overscroll-behavior 在旧版 WebView2 上不生效，
+// 用 JS 明确阻止「滚到边界后继续冒泡到背景页面」。
+document.addEventListener('wheel', e => {
+  const mask = document.getElementById('aboutModal');
+  if (!mask || mask.style.display === 'none') return;
+  const body = document.getElementById('aboutModal').querySelector('.modal-body');
+  if (!body) return;
+  // 模态框内容已滚到底（或不足一屏）时，彻底拦住滚轮
+  const atTop = body.scrollTop <= 0;
+  const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 1;
+  if ((atTop && e.deltaY < 0) || (atBottom && e.deltaY > 0)) {
+    e.preventDefault();
+  }
+}, { passive: false });
+
+// ESC 关闭
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const m = document.getElementById('aboutModal');
+    if (m && m.style.display !== 'none') hideAbout();
+  }
+});
+
+// ─── 发送成功清单 ──────────────────────────────────────────
+async function loadSuccessList() {
+  const box = document.getElementById('successListBox');
+  const body = document.getElementById('successListBody');
+  const rows = document.getElementById('successListRows');
+  try {
+    const res = await fetch('/api/success_list');
+    const data = await res.json();
+    const items = data.items || [];
+    if (!items.length) {
+      box.style.display = 'none';
+      return;
+    }
+    document.getElementById('successListCount').textContent = items.length;
+    rows.innerHTML = items.map((it, i) => {
+      const retry = it.attempts > 1
+        ? `<span class="sl-retry">${it.attempts} 次</span>` : '1 次';
+      return `<tr>
+        <td class="sl-index">${i + 1}</td>
+        <td>${escapeHtml(it.file)}</td>
+        <td>${escapeHtml(it.name)}</td>
+        <td>${retry}</td>
+      </tr>`;
+    }).join('');
+    box.style.display = 'block';
+    // 默认展开：用户点开汇总就是想核对清单
+    if (body.style.display === 'none') {
+      body.style.display = 'block';
+      document.getElementById('slToggle').textContent = '收起 ▴';
+    }
+  } catch (e) {
+    box.style.display = 'none';
+  }
+}
+
+function toggleSuccessList() {
+  const body = document.getElementById('successListBody');
+  const t = document.getElementById('slToggle');
+  const shown = body.style.display !== 'none';
+  body.style.display = shown ? 'none' : 'block';
+  t.textContent = shown ? '展开 ▾' : '收起 ▴';
+}
+
 // ─── 工具函数 ──────────────────────────────────────────────
 function toast(msg, type) {
   const el = document.createElement('div');
@@ -1409,10 +1929,8 @@ uploadZone.addEventListener('drop', e => {
   uploadZone.classList.remove('drag-over');
   const file = e.dataTransfer.files[0];
   if (file) {
-    const dt = new DataTransfer();
-    dt.items.add(file);
-    document.getElementById('excelFile').files = dt.files;
-    handleExcelUpload({target: {files: dt.files}});
+    // 直接调上传逻辑，不伪造 target（伪造的 target 没有 value 属性）
+    uploadExcelFile(file);
   }
 });
 
@@ -1496,8 +2014,11 @@ def upload_excel():
         return jsonify({"error": "未选择文件"})
 
     # secure_filename 会丢掉中文，用时间戳+扩展名保存
+    # 加随机后缀：同一秒内连续上传两个文件时，纯时间戳会撞名覆盖，
+    # 表现就是「重新上传后还是旧内容」。
     ext = os.path.splitext(file.filename)[1]
-    save_name = datetime.now().strftime("%Y%m%d_%H%M%S") + ext
+    save_name = (datetime.now().strftime("%Y%m%d_%H%M%S")
+                 + "_" + uuid.uuid4().hex[:8] + ext)
     save_path = os.path.join(UPLOAD_FOLDER, save_name)
     file.save(save_path)
 
@@ -1513,6 +2034,21 @@ def upload_excel():
     state["mappings"] = mappings
     _add_log(f"ℹ 已上传映射表: {file.filename} ({len(mappings)} 条映射)")
     return jsonify({"filename": file.filename, "count": len(mappings)})
+
+
+@app.route('/api/upload_excel/remove', methods=['POST'])
+def remove_uploaded_excel():
+    """移除已上传的映射表：清状态 + 删磁盘副本。"""
+    removed = _remove_uploaded_file()
+    with state.silent():
+        state["excel_uploaded"] = None
+        state["mappings"] = []
+        state["matched"] = []
+        state["grouped"] = []
+        state["unmatched_files"] = []
+    _add_log("ℹ 已移除上传的映射表"
+             + (f"（{len(removed)} 个文件副本）" if removed else ""))
+    return jsonify({"ok": True, "removed": removed})
 
 
 @app.route('/api/download_template')
@@ -1736,14 +2272,35 @@ def retry_confirm():
 
     state["queue"] = q.to_list()
     state["needs_review"] = [e.to_dict() for e in q.needs_review()]
-    state["stats"] = q.stats()
     state["active_queue"] = q
+
+    # 人工确认「已发送」时，把该条目的文件补进成功清单
+    if action == 'confirm':
+        success_list = list(state.get("success_list") or [])
+        existing = {(x['file'], x['name']) for x in success_list}
+        for e in q.entries:
+            if e.name != name:
+                continue
+            for fn in e.files:
+                if (fn, e.name) not in existing:
+                    success_list.append({'file': fn, 'name': e.name,
+                                         'attempts': e.attempt})
+                    existing.add((fn, e.name))
+        state["success_list"] = success_list
+
+    # 更新统计。注意：不能直接用 q.stats() 覆盖——
+    # 那样会丢掉文件维度的计数（files_done 等），只剩联系人维度。
+    stats = dict(state.get("stats") or {})
+    stats.update(q.stats())
+    stats['success_count'] = len(state.get("success_list") or [])
+    state["stats"] = stats
 
     _add_log(f"ℹ 人工处理「{name}」: {'确认已发送' if action == 'confirm' else '标记为未发送，将重新发送'}")
     remaining = len(q.pending())
     return jsonify({
         "ok": True,
         "needs_review": state["needs_review"],
+        "stats": state["stats"],
         "pending_count": remaining,
         "hint": ("队列已全部处理完毕" if remaining == 0
                  else f"有 {remaining} 个待发条目，请重新点「开始发送」"),
@@ -1800,19 +2357,92 @@ def save_settings():
     return jsonify({"ok": True, "saved": config_store.info()})
 
 
+def _reset_state_fields(keep_logs=True):
+    """
+    把 state 恢复到初始值（不碰磁盘配置）。
+
+    用 state.silent() 包住：否则每个字段赋值都会触发 on_change →
+    mark_dirty → 排一个防抖保存，2 秒后把「刚重置的值」又写回磁盘，
+    用户点了清除却没清掉（且第二次点会因为 payload 为空而看起来没反应）。
+    """
+    with state.silent():
+        for k, v in INITIAL_STATE_SNAPSHOT.items():
+            if keep_logs and k == "logs":
+                continue
+            state[k] = list(v) if isinstance(v, list) else (
+                dict(v) if isinstance(v, dict) else v)
+
+
+def _remove_uploaded_file():
+    """
+    删掉磁盘上残留的上传文件（步骤2 的映射表副本）。
+
+    不只删当前那一个——用户可能传过好几次（改文件重传），
+    每次都留一份副本。清空整个 _uploads 目录才不会留垃圾。
+    """
+    removed = []
+    src = state.get("excel_uploaded")
+    if src and src[1]:
+        path = src[1]
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+                removed.append(os.path.basename(path))
+        except OSError:
+            pass
+
+    # 清掉历史上传的其余副本
+    try:
+        if os.path.isdir(UPLOAD_FOLDER):
+            for fn in os.listdir(UPLOAD_FOLDER):
+                fp = os.path.join(UPLOAD_FOLDER, fn)
+                if os.path.isfile(fp) and fp not in (
+                        src[1] if src and src[1] else None,):
+                    try:
+                        os.remove(fp)
+                        removed.append(fn)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+    return removed
+
+
+@app.route('/api/settings', methods=['DELETE'])
 @app.route('/api/settings', methods=['DELETE'])
 def clear_settings():
     """清除已保存的配置（恢复出厂）。"""
     if state["sending"]:
         return jsonify({"error": "正在发送中，请先等待完成"})
-    # 内存状态回到初始值（保留 logs 便于用户看到刚才发生了什么）
-    for k, v in INITIAL_STATE_SNAPSHOT.items():
-        if k != "logs":
-            state[k] = list(v) if isinstance(v, list) else (
-                dict(v) if isinstance(v, dict) else v)
+
+    removed = _remove_uploaded_file()
+    _reset_state_fields(keep_logs=True)
     ok = config_store.delete()
-    _add_log("ℹ 已清除保存的配置")
+    _add_log("ℹ 已清除保存的配置"
+             + (f"，并删除 {len(removed)} 个上传文件副本" if removed else ""))
     return jsonify({"ok": ok, "config": config_store.info()})
+
+
+@app.route('/api/reset_all', methods=['POST'])
+def reset_all():
+    """
+    全部清除：彻底恢复到初始状态。
+
+    与 /api/settings DELETE 的区别：
+      - 清除配置：只删磁盘存档（下次启动不再恢复），保留当前界面
+      - 全部清除：内存状态 + 磁盘文件 + 界面 全部重置
+    """
+    if state["sending"]:
+        return jsonify({"error": "正在发送中，请先等待完成"})
+
+    removed = _remove_uploaded_file()
+    # 全部清除连日志一起清（这是「恢复初始状态」的应有之义）。
+    # 先记日志再清——否则这条提示自己又会被留下来。
+    _add_log("♻️ 已全部清除，程序恢复到初始状态")
+    _reset_state_fields(keep_logs=False)
+    ok = config_store.delete()
+    return jsonify({"ok": ok, "removed": removed, "config": config_store.info()})
 
 
 @app.route('/api/stop', methods=['POST'])
@@ -1820,6 +2450,34 @@ def stop():
     state["stop_requested"] = True
     _add_log("⏹ 用户请求停止...")
     return jsonify({"ok": True})
+
+
+@app.route('/api/about')
+def about():
+    """关于本软件：版本号、发布日期与更新日志。"""
+    info = about_info()
+    # 顺带报告运行环境，用户反馈问题时报这些信息很有用
+    info['runtime'] = {
+        'python': sys.version.split()[0],
+        'frozen': bool(getattr(sys, 'frozen', False)),
+        'platform': sys.platform,
+    }
+    return jsonify(info)
+
+
+@app.route('/api/success_list')
+def get_success_list():
+    """
+    发送成功清单（文件名 + 收件人名称）。
+
+    单独开接口而不是塞进 /api/status——后者每 800ms 轮询一次，
+    上百条明细每次全量传太浪费。
+    """
+    items = state.get("success_list") or []
+    return jsonify({
+        "items": items,
+        "count": len(items),
+    })
 
 
 @app.route('/api/status')
@@ -1932,6 +2590,9 @@ def _send_worker(send_list, enable_msg, msg_template, max_retries=2):
     files_done = 0            # 已成功发送的文件数
     files_failed = 0          # 明确失败的文件数
     files_uncertain = 0       # 状态不明的文件数（需人工确认）
+    # 成功清单：记录每个成功发送的文件及其收件人，
+    # 让用户能逐条核对「哪个文件发给了谁」——这比只看总数有用得多。
+    success_list = []
     # 游标：已处理到的文件位置（含失败）。不能拿 files_done 推算——
     # 失败的文件不推进 files_done，会让下一个条目的文件区间重复。
     file_cursor = 0
@@ -2008,6 +2669,13 @@ def _send_worker(send_list, enable_msg, msg_template, max_retries=2):
         # ── 按动作输出日志 ──
         if action == 'success':
             files_done += n_files
+            # 记录成功清单（文件名 + 收件人）
+            for fn in entry.files:
+                success_list.append({
+                    'file': fn,
+                    'name': entry.name,
+                    'attempts': entry.attempt,
+                })
             if entry.attempt > 1:
                 _add_log(f"✅ [{idx}/{total}] {entry.name} ← {entry.display_files} "
                          f"({file_range}，重试 {entry.attempt - 1} 次后成功)")
@@ -2043,7 +2711,11 @@ def _send_worker(send_list, enable_msg, msg_template, max_retries=2):
     stats['files_done'] = files_done
     stats['files_failed'] = files_failed
     stats['files_uncertain'] = files_uncertain
+    stats['success_count'] = len(success_list)
     state["stats"] = stats
+    # 成功清单明细单独存，不塞进 stats：
+    # /api/status 每 800ms 轮询一次，把上百条明细塞进去会浪费带宽。
+    state["success_list"] = success_list
     state["queue"] = queue.to_list()
     state["needs_review"] = [e.to_dict() for e in queue.needs_review()]
 

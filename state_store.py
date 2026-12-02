@@ -28,6 +28,7 @@
 
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional
 
 
@@ -55,6 +56,10 @@ class StateStore:
         self._data: Dict[str, Any] = dict(initial or {})
         self._on_change = on_change
         self.log_limit = log_limit
+        # 静默模式：为 True 时 __setitem__ 不触发 on_change 钩子。
+        # 用于「重置状态」这类批量赋值——否则每��赋值都排一个防抖保存，
+        # 结果清除配置后又把重置后的值写回磁盘。
+        self._silent = False
         # 读快照计数：用于测试与调试观察竞态
         self._writes = 0
         self._reads = 0
@@ -74,7 +79,8 @@ class StateStore:
             if key == 'logs' and self.log_limit and isinstance(value, list):
                 if len(value) > self.log_limit:
                     self._data[key] = value[-self.log_limit:]
-        self._notify(key, self._data.get(key))
+        if not self._silent:
+            self._notify(key, self._data.get(key))
 
     def __delitem__(self, key):
         with self._lock:
@@ -148,6 +154,8 @@ class StateStore:
             for k, v in items.items():
                 self._data[k] = v
                 self._writes += 1
+        if self._silent:
+            return
         for k in items:
             self._notify(k, self._data.get(k))
 
@@ -196,7 +204,8 @@ class StateStore:
             self._data.clear()
             self._data.update(new_data or {})
             self._writes += 1
-        self._notify('*', None)
+        if not self._silent:
+            self._notify('*', None)
 
     def reset_to(self, initial: Dict[str, Any]):
         """恢复为初始字段集（清掉运行时残留）。"""
@@ -205,6 +214,27 @@ class StateStore:
     def set_hook(self, on_change: Optional[Callable[[str, Any], None]]):
         """替换变更回调。"""
         self._on_change = on_change
+
+    @contextmanager
+    def silent(self):
+        """
+        静默赋值上下文：期间的所有 __setitem__ 不触发 on_change 钩子。
+
+        用途：批量重置状态（如「清除配置」「全部清除」）时，避免每个字段
+        都排一次防抖保存——那会导致清除完成后定时器又把重置后的状态
+        写回磁盘，用户点了清除却没清掉。
+
+        用法：
+            with state.silent():
+                state['folder_path'] = ''
+                state['mappings'] = []
+        """
+        prev = self._silent
+        self._silent = True
+        try:
+            yield self
+        finally:
+            self._silent = prev
 
     def stats(self) -> dict:
         with self._lock:

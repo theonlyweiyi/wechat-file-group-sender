@@ -22,6 +22,7 @@ a = Analysis(
     hiddenimports=[
         # 本项目模块
         'wechat_sender', 'send_outcome', 'retry', 'state_store', 'config_store',
+        'version',
         # web / excel
         'flask', 'werkzeug', 'openpyxl',
         # 键鼠模拟与 Win32
